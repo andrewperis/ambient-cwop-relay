@@ -1,0 +1,4 @@
+name: cwop-relay-infrastructure
+runtime:
+  name: python
+description: Private, disabled-by-default infrastructure for the CWOP relay dry-run.

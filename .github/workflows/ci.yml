@@ -1,0 +1,102 @@
+name: Synthetic Python CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run synthetic unit suite
+        run: python -B -m unittest discover -s tests -v
+      - name: Run local-only synthetic CLI
+        run: python -B -m cwop
+
+  firestore-sdk-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install hash-pinned service dependencies
+        run: python -m pip install --require-hashes -r requirements-service.txt
+      - name: Verify pinned Firestore SDK transaction lifecycle offline
+        run: python -B -m unittest discover -s tests -p 'test_firestore_sdk.py' -v
+
+  infrastructure-plan-mocks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install pinned Pulumi test dependencies
+        run: python -m pip install --disable-pip-version-check -r infra/pulumi/requirements-lock.txt
+      - name: Validate offline infrastructure config and Pulumi graph mocks
+        run: python -B -m unittest discover -s infra/pulumi -p 'test_*.py' -v
+
+  firestore-emulator-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install hash-pinned service dependencies
+        run: python -m pip install --require-hashes -r requirements-service.txt
+      - name: Run multiprocess conformance against the local Firestore emulator
+        env:
+          FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080"
+        run: >-
+          npx --yes firebase-tools@14.27.0
+          --config tests/firestore-emulator/firebase.json
+          --project demo-cwop-conformance
+          --non-interactive
+          emulators:exec --only firestore
+          "python -B -m unittest discover -s tests -p 'test_firestore_emulator.py' -v"
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build service image locally
+        run: docker build --tag cwop-service-ci .
+      - name: Smoke test with networking disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="cwop-service-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() { docker rm --force "$name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run --detach --network none --name "$name" cwop-service-ci
+          for attempt in $(seq 1 30); do
+            if docker exec "$name" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=1)' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker cp .github/scripts/service_smoke.py "$name":/tmp/service_smoke.py
+          docker exec "$name" python /tmp/service_smoke.py

@@ -1,0 +1,5 @@
+*
+!cwop/
+!cwop/*.py
+!requirements-service.txt
+# The context admits only package Python sources and the hashed dependency lock.
